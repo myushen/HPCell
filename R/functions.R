@@ -530,7 +530,7 @@ annotation_label_transfer <- function(input_read_RNA_assay,
   } 
   
   if(nrow(data_annotated) <= 30 | is.null(reference_azimuth)){
-    
+  
     # If too little immune cells
     return(data_annotated)
     #saveRDS(output_path)
@@ -566,11 +566,40 @@ annotation_label_transfer <- function(input_read_RNA_assay,
     azimuth_annotation = 
       tryCatch({
         
+        # This is necessary because Azimuth relies on Seurat: https://github.com/satijalab/azimuth/issues/195
+        if (!"Seurat" %in% .packages()) {
+          library(Seurat)
+        }
+        
         if(ncol(input_read_RNA_assay)<200) k.weight = 25
         else k.weight = 50
         
-        input_read_RNA_assay |> RenameAssays(assay.name = assay, new.assay.name = "RNA") |> 
-          Azimuth::RunAzimuth(reference = reference_azimuth, assay = "RNA", umap.name = "refUMAP") |> 
+        # input_read_RNA_assay |> RenameAssays(assay.name = assay, new.assay.name = "RNA") |> 
+        #   Azimuth::RunAzimuth(reference = reference_azimuth, assay = "RNA", umap.name = "refUMAP")
+        {
+          tmp <- input_read_RNA_assay |> RenameAssays(assay.name = assay, new.assay.name = "RNA")
+          
+          # Below is solved in Azimuth 0.5.1: https://github.com/satijalab/azimuth/issues/294
+          # # Azimuth 0.5.0 calls GetAssayData(slot = ...) in ConvertGeneNames(),
+          # # which is defunct in SeuratObject >= 5.0.0. The binding is in
+          # # `imports:Azimuth` (parent.env of Azimuth's namespace), confirmed by
+          # # inspection. Patch it there so all internal Azimuth calls are
+          # # intercepted, then restore on exit.
+          # .az_imp <- parent.env(asNamespace("Azimuth"))
+          # .orig_gad <- get("GetAssayData", envir = .az_imp, inherits = FALSE)
+          # .shim_gad <- local({
+          #   orig <- .orig_gad
+          #   function(object, slot = NULL, layer = NULL, ...) {
+          #     if (!is.null(slot) && is.null(layer)) layer <- slot
+          #     orig(object, layer = layer, ...)
+          #   }
+          # })
+          # try(unlockBinding("GetAssayData", .az_imp), silent = TRUE)
+          # assign("GetAssayData", .shim_gad, envir = .az_imp)
+          # on.exit(assign("GetAssayData", .orig_gad, envir = .az_imp), add = TRUE)
+          
+          Azimuth::RunAzimuth(tmp, reference = reference_azimuth, assay = "RNA", umap.name = "refUMAP")
+        } %>% 
           as_tibble() |>
           dplyr::select(.cell, any_of(
             c(
@@ -922,6 +951,7 @@ alive_identification <- function(input_read_RNA_assay,
 }
 
 
+
 #' Doublet Identification
 #'
 #' @description
@@ -1213,20 +1243,25 @@ non_batch_variation_removal <- function(input_read_RNA_assay,
   min_cells <- if (bigm_lgl) 5L else 0L
   new_min_cells = calculate_num_genes_express_in_cells(m, min_cells) # update min_cells if needed
     
-  input_read_RNA_assay <- 
+  input_read_RNA_assay <- tryCatch(
     input_read_RNA_assay |>
-          SCTransform(
-            assay = assay,
-            return.only.var.genes = FALSE,
-            residual.features = NULL,
-            vars.to.regress = factors_to_regress,
-            vst.flavor = "v2",
-            scale_factor = 2186,
-            conserve.memory = TRUE,
-            min_cells = new_min_cells
-          )
-  # |> 
-  #   GetAssayData(assay="SCT")
+      SCTransform(
+        assay = assay,
+        return.only.var.genes = FALSE,
+        residual.features = NULL,
+        vars.to.regress = factors_to_regress,
+        vst.flavor = "v2",
+        scale_factor = 2186,
+        conserve.memory = TRUE,
+        min_cells = new_min_cells
+      ),
+    error = function(e) {
+      warning("HPCell says: post transformed distribution of the sample introduced few overdispersion genes, return NULL because these are very few edge cases.")
+      NULL
+    }
+  )
+  
+  if (is.null(input_read_RNA_assay)) return(NULL)
   
   sct_mat <- input_read_RNA_assay |>  GetAssayData(assay="SCT")
 
@@ -2396,9 +2431,6 @@ cell_communication <- function(input_read_RNA_assay,
   if (meta |> distinct(.data[[cell_type_column]]) |> pull() |> length() <= 1) return(NULL)
 
   
-  # Generalise sample column
-  sample_col <- colnames(meta) |> stringr::str_subset("(?i)sample") |> first()
-  
   # Choose cellchat reference
   DB <- switch(species_db, human = CellChat::CellChatDB.human, mouse = CellChat::CellChatDB.mouse)
   projectionDB <- switch(species_db, human = CellChat::PPI.human, mouse = CellChat::PPI.mouse)
@@ -2435,8 +2467,20 @@ cell_communication <- function(input_read_RNA_assay,
 
     # Filter the number of cells in each group are less than 10
     CellChat::filterCommunication(min.cells = 10) |>
-    CellChat::computeCommunProbPathway() |>
     CellChat::aggregateNet()
+  
+  candidate_pathways <- unique(stats::na.omit(
+    as.character(cellchat@LR$LRsig$pathway_name)
+  ))
+  
+  if (length(candidate_pathways) > 1L) {
+    candidate <- cellchat |> CellChat::computeCommunProbPathway()
+    
+    # Retain netP only if at least two significant pathways remain
+    if (length(candidate@netP$pathways) > 1L) {
+      cellchat <- candidate
+    }
+  }
 
   gc()
 
@@ -2473,7 +2517,7 @@ cell_communication <- function(input_read_RNA_assay,
     pivot_longer(-source, names_to = "target", values_to = "interaction_weight")
   
   result = lr_tbl |> left_join(pathway_tbl,  by = c("source", "target", "pathway_name")) |>
-      mutate(sample_id = unique(meta[[sample_col]])  ) |>
+      mutate(sample_id = unique(cellchat@meta$sample_id)) |>
       left_join(cell_interaction_count) |> left_join(cell_interaction_weight) |>
       as_tibble()
 }
