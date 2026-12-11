@@ -406,7 +406,8 @@ score_cell_cycle_seurat.HPCell = function(input_hpc, target_input = "data_object
       user_function = cell_cycle_scoring |> quote() , 
       input_read_RNA_assay = target_input |> is_target(), 
       empty_droplets_tbl = "empty_tbl" |> is_target() ,
-      feature_nomenclature = "gene_nomenclature" |> is_target() 
+      feature_nomenclature = "gene_nomenclature" |> is_target(),
+      species_db = "species" |> is_target()
     )
   
 }

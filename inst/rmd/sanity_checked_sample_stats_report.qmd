@@ -14,7 +14,8 @@ format:
 abstract: >
   Per-sample count-range sanity checks applied after `transform_assay`.
   Three binary flags are evaluated for each sample: maximum count < 10,
-  minimum count < 0, and majority of non-zero counts being non-integer.
+  minimum count < 0, and tiny floating-point rounding error in otherwise
+  integer-like counts.
 knitr:
   opts_chunk:
     message: false
@@ -81,21 +82,33 @@ sanity_check_tbl |>
   theme(axis.text.x = element_text(angle = 20, hjust = 1))
 ```
 
-## Flag Co-occurrence
+## Sanity Checks Failed per Sample
 
-Number of flags carried simultaneously per sample.
+Distribution of samples by how many of the sanity checks they fail. Samples
+failing **0** checks (green) pass every check; samples failing one or more
+(red) need inspection.
 
 ```{r flag-combo, fig.height=4, fig.width=5}
+n_checks <- length(sanity_check_cols)
+
 sanity_check_tbl |>
-  mutate(n_flags = rowSums(across(all_of(sanity_check_cols)))) |>
-  count(n_flags) |>
-  ggplot(aes(x = factor(n_flags), y = n, fill = factor(n_flags))) +
-  geom_col(show.legend = FALSE, width = 0.5) +
+  mutate(n_failed = rowSums(across(all_of(sanity_check_cols)))) |>
+  count(n_failed) |>
+  # show every possible count (0..n_checks), even if no sample has it
+  complete(n_failed = 0:n_checks, fill = list(n = 0L)) |>
+  mutate(status = if_else(n_failed == 0, "Passed all checks", "Failed >= 1 check")) |>
+  ggplot(aes(x = factor(n_failed), y = n, fill = status)) +
+  geom_col(width = 0.5) +
   geom_text(aes(label = n), vjust = -0.4, size = 3.5) +
-  scale_fill_brewer(palette = "Pastel1") +
-  labs(x = "Number of flags", y = "Number of samples",
-       title = "Flag co-occurrence") +
-  theme_minimal(base_size = 12)
+  scale_fill_manual(
+    values = c("Passed all checks" = "#2e9e4f", "Failed >= 1 check" = "#d9534f"),
+    name = NULL
+  ) +
+  scale_y_continuous(expand = expansion(mult = c(0, 0.1))) +
+  labs(x = "Number of checks failed", y = "Number of samples",
+       title = "Sanity checks failed per sample") +
+  theme_minimal(base_size = 12) +
+  theme(legend.position = "bottom")
 ```
 
 ## Flagged Sample Detail
